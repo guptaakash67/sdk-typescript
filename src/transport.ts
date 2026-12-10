@@ -1,6 +1,6 @@
 import type { components } from "./schema.js";
 
-const VERSION = "10.9.0";
+const VERSION = "12.7.3";
 const DEFAULT_BASE_URL = "https://proofline.sh";
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_RETRIES = 3;
@@ -11,10 +11,42 @@ const secrets = new WeakMap<SecretToken, string>();
 /** Why a review request created nothing; `reason` names the setting to change. */
 export type RunNowRefusal = components["schemas"]["RunNowRefusalView"];
 
+interface ConfigurationViolation {
+  key: string;
+  reason: string;
+  line?: number | null;
+}
+
+/** Recovery details for a refused API v2 configuration request. */
+export type ConfigurationProblem =
+  | {
+      type: "urn:proofline:api:v2:key_owned_by_file";
+      key: string;
+      owner: { path: string; commit_sha: string; line: number };
+    }
+  | {
+      type: "urn:proofline:api:v2:key_locked";
+      key: string;
+      owner: { layer: string; resource_id: string };
+    }
+  | {
+      type: "urn:proofline:api:v2:invalid_configuration";
+      errors: ConfigurationViolation[];
+      notices?: ConfigurationViolation[];
+    }
+  | {
+      type: "urn:proofline:api:v2:approval_required";
+      approval_id: string;
+      approval_url: string;
+      approval_categories: string[];
+    };
+
 export interface ProblemFields {
   title?: string;
   refusal?: RunNowRefusal;
   repositoryName?: string;
+  configurationProblem?: ConfigurationProblem;
+  code?: string;
 }
 
 export class SecretToken {
@@ -94,6 +126,15 @@ export class ProoflineError extends Error {
     return this.#fields.repositoryName;
   }
 
+  get configurationProblem(): ConfigurationProblem | undefined {
+    return this.#fields.configurationProblem;
+  }
+
+  /** The problem's stable code, such as `private_beta_required`, when the server sends one. */
+  get code(): string | undefined {
+    return this.#fields.code;
+  }
+
   toJSON(): { status: number } {
     return { status: this.status };
   }
@@ -113,13 +154,24 @@ export interface ClientOptions {
 export interface Parameters {
   path?: object;
   query?: object;
+  revisionHeaders?: RevisionHeaders | undefined;
 }
+
+export interface RevisionResponse<T> {
+  body: T;
+  etag: string | null;
+}
+
+type RevisionHeaders = Partial<
+  Record<"If-Match" | "If-None-Match" | "Idempotency-Key", string | undefined>
+>;
 
 export type Invoke = <T>(
   method: string,
   template: string,
   parameters: Parameters,
   body?: object,
+  revision?: { etag?: true; headers?: RevisionHeaders },
 ) => Promise<T>;
 
 function environmentToken(): string | undefined {
@@ -306,6 +358,74 @@ function refusal(value: unknown): RunNowRefusal | undefined {
   return shape?.(value) ? (value as RunNowRefusal) : undefined;
 }
 
+function configurationViolation(value: unknown): ConfigurationViolation | null {
+  if (!record(value)) return null;
+  const { key, reason, line } = value;
+  if (typeof key !== "string" || typeof reason !== "string") return null;
+  if (
+    line === null ||
+    (typeof line === "number" && Number.isSafeInteger(line) && line >= 0)
+  )
+    return { key, reason, line };
+  return { key, reason };
+}
+
+// Undefined means an unrelated problem. Null means a recognized type with malformed fields.
+function configurationProblem(
+  type: string,
+  body: Body,
+): ConfigurationProblem | null | undefined {
+  const { key, owner, errors, approval_id, approval_url, approval_categories } =
+    body;
+  switch (type) {
+    case "urn:proofline:api:v2:key_owned_by_file": {
+      if (typeof key !== "string" || !record(owner)) return null;
+      const { path, commit_sha, line } = owner;
+      if (
+        typeof path !== "string" ||
+        typeof commit_sha !== "string" ||
+        typeof line !== "number" ||
+        !Number.isInteger(line)
+      )
+        return null;
+      return { type, key, owner: { path, commit_sha, line } };
+    }
+    case "urn:proofline:api:v2:key_locked": {
+      if (typeof key !== "string" || !record(owner)) return null;
+      const { layer, resource_id } = owner;
+      if (typeof layer !== "string" || typeof resource_id !== "string")
+        return null;
+      return { type, key, owner: { layer, resource_id } };
+    }
+    case "urn:proofline:api:v2:invalid_configuration": {
+      if (!Array.isArray(errors)) return null;
+      const violations = errors.map(configurationViolation);
+      if (!violations.every((violation) => violation !== null)) return null;
+      const notices = Array.isArray(body.notices)
+        ? body.notices
+            .map(configurationViolation)
+            .filter((notice) => notice !== null)
+        : undefined;
+      return {
+        type,
+        errors: violations,
+        ...(notices === undefined ? {} : { notices }),
+      };
+    }
+    case "urn:proofline:api:v2:approval_required":
+      if (
+        typeof approval_id !== "string" ||
+        typeof approval_url !== "string" ||
+        !Array.isArray(approval_categories) ||
+        !approval_categories.every((category) => typeof category === "string")
+      )
+        return null;
+      return { type, approval_id, approval_url, approval_categories };
+    default:
+      return undefined;
+  }
+}
+
 function problem(
   status: number,
   value: unknown,
@@ -327,7 +447,23 @@ function problem(
         ? "the server refused the request without a problem detail"
         : // Logged internal errors omit detail; the problem itself still arrived.
           `the server returned the problem "${title}" without a detail`;
-  const fields = title === undefined ? {} : { title };
+  const fields: ProblemFields = {
+    ...(title === undefined ? {} : { title }),
+    ...(typeof body.code === "string" ? { code: body.code } : {}),
+  };
+  const configuration = configurationProblem(type, body);
+  if (configuration === null)
+    return new ProoflineError(
+      status,
+      "urn:proofline:sdk:invalid-response",
+      detail,
+      fields,
+    );
+  if (configuration !== undefined)
+    return new ProoflineError(status, type, detail, {
+      ...fields,
+      configurationProblem: configuration,
+    });
   // The contract types a refusal only as a review request's 400. The 402 a
   // credit refusal answers is undocumented, so it stays a plain problem.
   if (status !== 400 || !("refusal" in body))
@@ -346,6 +482,7 @@ function problem(
       fields,
     );
   return new ProoflineError(status, type, detail, {
+    ...fields,
     title,
     refusal: view,
     repositoryName: body.repository_name,
@@ -446,9 +583,18 @@ export class Transport {
     if (/[{}]/.test(path))
       throw new TypeError("a required path coordinate is missing");
     const url = new URL(path, this.#base);
+    // Every public query parameter is form style with explode: an array
+    // repeats its name and an object sends one pair per member.
     for (const [key, value] of Object.entries(parameters.query ?? {})) {
-      if (value !== null && value !== undefined)
-        url.searchParams.set(key, String(value));
+      if (value === null || value === undefined) continue;
+      const pairs: [string, unknown][] = Array.isArray(value)
+        ? value.map((item) => [key, item])
+        : typeof value === "object"
+          ? Object.entries(value)
+          : [[key, value]];
+      for (const [name, item] of pairs)
+        if (item !== null && item !== undefined)
+          url.searchParams.append(name, String(item));
     }
     const requestBody = body === undefined ? undefined : JSON.stringify(body);
     if (mcpPhase && new TextEncoder().encode(requestBody).length > 8192)
@@ -458,6 +604,17 @@ export class Transport {
         Accept: accept,
         "User-Agent": `proofline-typescript/${VERSION}`,
       });
+      for (const [name, value] of Object.entries(
+        parameters.revisionHeaders ?? {},
+      )) {
+        if (value !== undefined) {
+          try {
+            headers.set(name, value);
+          } catch {
+            throw new TypeError("invalid revision header value");
+          }
+        }
+      }
       if (requestBody !== undefined)
         headers.set("Content-Type", "application/json");
       if (mcpPhase) {
